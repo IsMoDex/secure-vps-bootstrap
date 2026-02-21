@@ -1,0 +1,20 @@
+---
+- name: Ensure BBR sysctl config is present
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/99-bbr.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      {% for key, value in bbr_sysctl_params.items() %}
+      {{ key }} = {{ value }}
+      {% endfor %}
+  when: bbr_enable
+  notify: Reload sysctl
+
+- name: Ensure BBR sysctl config is absent when disabled
+  ansible.builtin.file:
+    path: /etc/sysctl.d/99-bbr.conf
+    state: absent
+  when: not bbr_enable
+  notify: Reload sysctl

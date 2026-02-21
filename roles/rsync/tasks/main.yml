@@ -1,0 +1,6 @@
+---
+- name: Ensure rsync package is installed
+  ansible.builtin.apt:
+    name: "{{ rsync_package_name }}"
+    state: present
+    lock_timeout: "{{ apt_lock_timeout }}"

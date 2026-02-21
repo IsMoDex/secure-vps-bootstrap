@@ -1,0 +1,5 @@
+---
+# Local sensitive overrides (this file should stay untracked).
+# Copy to inventories/vpn/group_vars/private.local.yml and set real values.
+
+admin_user_ssh_pubkey: "ssh-ed25519 paste_here_your_public_key_ed25519 your@laptop"

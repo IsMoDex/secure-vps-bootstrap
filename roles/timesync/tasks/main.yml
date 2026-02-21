@@ -1,0 +1,73 @@
+---
+- name: Validate selected timesync provider
+  ansible.builtin.assert:
+    that:
+      - timesync_provider in ["chrony", "systemd-timesyncd"]
+    fail_msg: "timesync_provider must be either 'chrony' or 'systemd-timesyncd'."
+
+- name: Read current timezone
+  ansible.builtin.command:
+    cmd: timedatectl show --property=Timezone --value
+  register: current_timezone
+  changed_when: false
+
+- name: Set timezone
+  ansible.builtin.command:
+    cmd: "timedatectl set-timezone {{ timesync_timezone }}"
+  when: current_timezone.stdout != timesync_timezone
+
+- name: Install chrony when selected
+  ansible.builtin.apt:
+    name: chrony
+    state: present
+    lock_timeout: "{{ apt_lock_timeout }}"
+  when: timesync_provider == "chrony"
+
+- name: Configure chrony
+  ansible.builtin.template:
+    src: chrony.conf.j2
+    dest: /etc/chrony/chrony.conf
+    owner: root
+    group: root
+    mode: "0644"
+  when: timesync_provider == "chrony"
+  notify: Restart chrony
+
+- name: Ensure chrony is enabled and running
+  ansible.builtin.service:
+    name: chrony
+    state: started
+    enabled: true
+  when: timesync_provider == "chrony"
+
+- name: Stop and disable systemd-timesyncd when chrony is selected
+  ansible.builtin.service:
+    name: systemd-timesyncd
+    state: stopped
+    enabled: false
+  when: timesync_provider == "chrony"
+  failed_when: false
+
+- name: Remove chrony when systemd-timesyncd is selected
+  ansible.builtin.apt:
+    name: chrony
+    state: absent
+    lock_timeout: "{{ apt_lock_timeout }}"
+  when: timesync_provider == "systemd-timesyncd"
+
+- name: Configure systemd-timesyncd
+  ansible.builtin.template:
+    src: timesyncd.conf.j2
+    dest: /etc/systemd/timesyncd.conf
+    owner: root
+    group: root
+    mode: "0644"
+  when: timesync_provider == "systemd-timesyncd"
+  notify: Restart systemd-timesyncd
+
+- name: Ensure systemd-timesyncd is enabled and running
+  ansible.builtin.service:
+    name: systemd-timesyncd
+    state: started
+    enabled: true
+  when: timesync_provider == "systemd-timesyncd"

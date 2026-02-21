@@ -1,0 +1,47 @@
+---
+- name: Build effective fail2ban ignore list
+  ansible.builtin.set_fact:
+    fail2ban_effective_ignoreip: "{{ ((fail2ban_ignoreip | default([])) + (fail2ban_runtime_ignoreip | default([]))) | unique }}"
+    fail2ban_effective_backend: "{{ fail2ban_backend }}"
+
+- name: Configure fail2ban sshd jail
+  ansible.builtin.template:
+    src: jail.local.j2
+    dest: /etc/fail2ban/jail.d/sshd.local
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart fail2ban
+
+- name: Validate fail2ban configuration
+  ansible.builtin.command:
+    cmd: fail2ban-client -t
+  register: fail2ban_config_test
+  changed_when: false
+  failed_when: false
+
+- name: Switch fail2ban backend to auto when preferred backend fails validation
+  ansible.builtin.set_fact:
+    fail2ban_effective_backend: auto
+  when:
+    - fail2ban_config_test.rc != 0
+    - fail2ban_effective_backend != "auto"
+
+- name: Reconfigure fail2ban sshd jail with backend fallback
+  ansible.builtin.template:
+    src: jail.local.j2
+    dest: /etc/fail2ban/jail.d/sshd.local
+    owner: root
+    group: root
+    mode: "0644"
+  when:
+    - fail2ban_config_test.rc != 0
+    - fail2ban_effective_backend == "auto"
+  notify: Restart fail2ban
+
+- name: Validate fail2ban configuration after backend fallback
+  ansible.builtin.command:
+    cmd: fail2ban-client -t
+  register: fail2ban_config_test_final
+  changed_when: false
+  failed_when: fail2ban_config_test_final.rc != 0

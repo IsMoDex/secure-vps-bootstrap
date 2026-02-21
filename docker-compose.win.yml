@@ -1,0 +1,14 @@
+services:
+  ansible:
+    build: .
+    image: ansible-vpn-bootstrap:latest
+    working_dir: /work
+    volumes:
+      - .:/work
+      - ${USERPROFILE}/.ssh/vpn_ed25519:/keys/vpn_ed25519:ro
+      - ${USERPROFILE}/.ssh/vpn_ed25519.pub:/keys/vpn_ed25519.pub:ro
+    environment:
+      - ANSIBLE_CONFIG=/work/ansible.cfg
+      - ANSIBLE_PRIVATE_KEY_FILE=/root/.ssh/vpn_ed25519
+      - ANSIBLE_SSH_ARGS=-F /dev/null -o ConnectTimeout=30 -o ConnectionAttempts=10 -o ServerAliveInterval=20 -o ServerAliveCountMax=6
+      - ANSIBLE_ASK_PASS=auto

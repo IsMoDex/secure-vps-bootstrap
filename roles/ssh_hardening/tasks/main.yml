@@ -1,0 +1,107 @@
+---
+- name: Ensure sshd drop-in directory exists
+  ansible.builtin.file:
+    path: /etc/ssh/sshd_config.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Check admin authorized_keys file
+  ansible.builtin.stat:
+    path: "/home/{{ admin_user_name }}/.ssh/authorized_keys"
+  register: admin_authorized_keys
+
+- name: Ensure admin key exists before disabling password/root login
+  ansible.builtin.assert:
+    that:
+      - admin_authorized_keys.stat.exists
+      - (admin_authorized_keys.stat.size | int) > 0
+    fail_msg: "Refusing SSH hardening: /home/{{ admin_user_name }}/.ssh/authorized_keys is missing or empty."
+
+- name: Configure SSH hardening drop-in
+  ansible.builtin.template:
+    src: 99-hardening.conf.j2
+    dest: "{{ ssh_hardening_dropin_file }}"
+    owner: root
+    group: root
+    mode: "0644"
+  register: ssh_hardening_config
+
+- name: Remove legacy SSH hardening drop-in file
+  ansible.builtin.file:
+    path: /etc/ssh/sshd_config.d/99-hardening.conf
+    state: absent
+  when: ssh_hardening_dropin_file != "/etc/ssh/sshd_config.d/99-hardening.conf"
+  register: ssh_hardening_legacy_dropin_removed
+
+- name: Check cloud-init SSH drop-in presence
+  ansible.builtin.stat:
+    path: /etc/ssh/sshd_config.d/50-cloud-init.conf
+  register: ssh_hardening_cloud_init_dropin
+  when: ssh_hardening_manage_cloud_init_conf | default(true)
+
+- name: Disable password auth in cloud-init SSH drop-in
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config.d/50-cloud-init.conf
+    regexp: "^\\s*PasswordAuthentication\\s+.*$"
+    line: "PasswordAuthentication no"
+    create: false
+  when:
+    - ssh_hardening_manage_cloud_init_conf | default(true)
+    - ssh_hardening_cloud_init_dropin.stat.exists | default(false)
+  register: ssh_hardening_cloud_init_dropin_patched
+
+- name: Enforce SSH hardening directives in main sshd_config
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: "^\\s*#?\\s*{{ item.key }}\\s+.*$"
+    line: "{{ item.key }} {{ item.value }}"
+    insertbefore: "^Match\\s"
+    create: false
+  loop:
+    - { key: "PermitRootLogin", value: "{{ ssh_hardening_permit_root_login }}" }
+    - { key: "PasswordAuthentication", value: "{{ ssh_hardening_password_authentication }}" }
+    - { key: "KbdInteractiveAuthentication", value: "{{ ssh_hardening_kbd_interactive_authentication }}" }
+    - { key: "ChallengeResponseAuthentication", value: "{{ ssh_hardening_challenge_response_authentication }}" }
+    - { key: "PubkeyAuthentication", value: "{{ ssh_hardening_pubkey_authentication }}" }
+    - { key: "PermitEmptyPasswords", value: "{{ ssh_hardening_permit_empty_passwords }}" }
+    - { key: "UsePAM", value: "{{ ssh_hardening_use_pam }}" }
+  register: ssh_hardening_main_config
+
+- name: Validate sshd configuration
+  ansible.builtin.command:
+    cmd: /usr/sbin/sshd -t
+  changed_when: false
+
+- name: Read effective SSH daemon settings
+  ansible.builtin.command:
+    cmd: /usr/sbin/sshd -T
+  register: sshd_effective
+  changed_when: false
+
+- name: Assert SSH hardening is effective
+  ansible.builtin.assert:
+    that:
+      - (('permitrootlogin ' ~ (ssh_hardening_permit_root_login | lower)) in (sshd_effective.stdout | lower))
+      - (('passwordauthentication ' ~ (ssh_hardening_password_authentication | lower)) in (sshd_effective.stdout | lower))
+      - (('kbdinteractiveauthentication ' ~ (ssh_hardening_kbd_interactive_authentication | lower)) in (sshd_effective.stdout | lower))
+      - (('pubkeyauthentication ' ~ (ssh_hardening_pubkey_authentication | lower)) in (sshd_effective.stdout | lower))
+    fail_msg: "SSH hardening directives are not effective in sshd runtime config."
+
+- name: Apply ssh service reload/restart after hardening checks
+  when: >
+    ssh_hardening_config.changed or
+    ssh_hardening_main_config.changed or
+    (ssh_hardening_cloud_init_dropin_patched.changed | default(false)) or
+    (ssh_hardening_legacy_dropin_removed.changed | default(false))
+  block:
+    - name: Reload ssh service
+      ansible.builtin.service:
+        name: "{{ ssh_hardening_service_name }}"
+        state: reloaded
+  rescue:
+    - name: Restart ssh service when reload is unavailable
+      ansible.builtin.service:
+        name: "{{ ssh_hardening_service_name }}"
+        state: restarted

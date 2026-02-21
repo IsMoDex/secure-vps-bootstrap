@@ -1,0 +1,18 @@
+#!/usr/bin/env sh
+set -eu
+
+staged_diff="$(git diff --cached -U0 --no-color)"
+
+if printf '%s\n' "$staged_diff" | grep -E "^\+.*ansible_host=[0-9]{1,3}(\.[0-9]{1,3}){3}\b" >/dev/null; then
+  echo "ERROR: Staged changes include a raw server IP in ansible_host."
+  echo "Use inventories/vpn/hosts.ini (ignored) and keep only placeholder in tracked files."
+  exit 1
+fi
+
+if printf '%s\n' "$staged_diff" | grep -E "^\+.*admin_user_ssh_pubkey:.*ssh-ed25519 [A-Za-z0-9+/=]{30,}" >/dev/null; then
+  echo "ERROR: Staged changes include a likely real SSH public key."
+  echo "Store it in inventories/vpn/group_vars/private.local.yml (ignored by git)."
+  exit 1
+fi
+
+exit 0

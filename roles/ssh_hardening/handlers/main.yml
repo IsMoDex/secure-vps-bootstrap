@@ -1,0 +1,12 @@
+---
+- name: Reload ssh service
+  block:
+    - name: Try reload ssh service
+      ansible.builtin.service:
+        name: "{{ ssh_hardening_service_name }}"
+        state: reloaded
+  rescue:
+    - name: Restart ssh service when reload is unavailable
+      ansible.builtin.service:
+        name: "{{ ssh_hardening_service_name }}"
+        state: restarted

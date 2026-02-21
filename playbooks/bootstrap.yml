@@ -1,0 +1,229 @@
+---
+- name: VPN host bootstrap
+  hosts: vpn
+  become: true
+  gather_facts: true
+  any_errors_fatal: true
+
+  pre_tasks:
+    - name: Wait for SSH connectivity before bootstrap
+      ansible.builtin.wait_for_connection:
+        timeout: "{{ bootstrap_wait_for_ssh_timeout }}"
+        connect_timeout: 15
+        sleep: 5
+        delay: 0
+
+    - name: Check local private vars file
+      ansible.builtin.stat:
+        path: "{{ playbook_dir }}/../inventories/vpn/group_vars/private.local.yml"
+      delegate_to: localhost
+      become: false
+      register: bootstrap_private_vars_file
+
+    - name: Load local private vars overrides
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../inventories/vpn/group_vars/private.local.yml"
+      no_log: true
+      when: bootstrap_private_vars_file.stat.exists
+
+    - name: Check OS family
+      ansible.builtin.assert:
+        that:
+          - ansible_os_family == "Debian"
+        fail_msg: "This repository currently supports Debian/Ubuntu hosts only."
+
+    - name: Wait for cloud-init to finish on Ubuntu
+      ansible.builtin.command:
+        cmd: /bin/sh -c 'if command -v cloud-init >/dev/null 2>&1; then cloud-init status --wait; fi'
+      register: cloud_init_wait
+      changed_when: false
+      failed_when: >
+        (cloud_init_wait.rc not in [0, 2]) or
+        (
+          'status: done' not in (cloud_init_wait.stdout | lower) and
+          'status: disabled' not in (cloud_init_wait.stdout | lower)
+        )
+      when:
+        - ansible_distribution == "Ubuntu"
+        - bootstrap_wait_for_cloud_init | default(true)
+
+    - name: Warm up apt cache once with lock/retry handling
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: "{{ apt_cache_valid_time }}"
+        lock_timeout: "{{ apt_lock_timeout }}"
+        update_cache_retries: "{{ apt_update_cache_retries }}"
+        update_cache_retry_max_delay: "{{ apt_update_cache_retry_max_delay }}"
+
+    - name: Check whether admin user already exists
+      ansible.builtin.command:
+        cmd: "id -u {{ admin_user_name }}"
+      changed_when: false
+      failed_when: false
+      register: admin_user_check
+
+    - name: Require first bootstrap run as root
+      ansible.builtin.assert:
+        that:
+          - (ansible_user | default('')) == "root" or admin_user_check.rc == 0
+        fail_msg: "First bootstrap run must use ansible_user=root until user '{{ admin_user_name }}' exists."
+      when: require_root_for_bootstrap | default(true)
+
+    - name: Detect current SSH client endpoint
+      ansible.builtin.command:
+        cmd: /bin/sh -c 'printf "%s" "$SSH_CLIENT"'
+      become: false
+      changed_when: false
+      failed_when: false
+      register: bootstrap_ssh_client
+      when: fail2ban_add_current_ssh_client_to_ignoreip | default(true)
+
+    - name: Add current SSH client IP to runtime fail2ban ignore list
+      ansible.builtin.set_fact:
+        fail2ban_runtime_ignoreip:
+          - "{{ bootstrap_ssh_client.stdout | trim | regex_replace('\\s+.*$', '') }}"
+      when:
+        - fail2ban_add_current_ssh_client_to_ignoreip | default(true)
+        - (bootstrap_ssh_client.stdout | trim | length) > 0
+
+  roles:
+    - role: sudoers
+    - role: ufw
+    - role: fail2ban
+    - role: rsync
+    - role: bbr_sysctl
+    - role: timesync
+    - role: xui
+      when: xui_enable | default(false)
+    - role: users_admin
+
+  post_tasks:
+    - name: Verify admin user exists after bootstrap
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ admin_user_name }}"
+
+    - name: Ensure fail2ban is enabled and started at the end of bootstrap
+      block:
+        - name: Start and enable fail2ban service
+          ansible.builtin.service:
+            name: fail2ban
+            state: started
+            enabled: true
+      rescue:
+        - name: Collect fail2ban diagnostics when start fails
+          ansible.builtin.command:
+            cmd: /bin/sh -c 'journalctl -u fail2ban -n 80 --no-pager || true'
+          changed_when: false
+          register: fail2ban_start_diagnostics
+
+        - name: Fail with fail2ban diagnostics
+          ansible.builtin.fail:
+            msg: |
+              fail2ban failed to start at the end of bootstrap.
+              Diagnostics:
+              {{ fail2ban_start_diagnostics.stdout | default('no journal output') }}
+      when:
+        - fail2ban_enable
+        - fail2ban_defer_start_until_end | default(true)
+
+    - name: Verify fail2ban remains active after startup
+      block:
+        - name: Wait until fail2ban service is active
+          ansible.builtin.command:
+            cmd: systemctl is-active fail2ban
+          register: fail2ban_active_check
+          changed_when: false
+          retries: 6
+          delay: 2
+          until:
+            - fail2ban_active_check.rc == 0
+            - (fail2ban_active_check.stdout | trim) == "active"
+      rescue:
+        - name: Collect fail2ban diagnostics when active check fails
+          ansible.builtin.command:
+            cmd: /bin/sh -c 'journalctl -u fail2ban -n 120 --no-pager || true'
+          changed_when: false
+          register: fail2ban_active_diagnostics
+
+        - name: Collect fail2ban log file tail
+          ansible.builtin.command:
+            cmd: /bin/sh -c 'tail -n 120 /var/log/fail2ban.log 2>/dev/null || true'
+          changed_when: false
+          register: fail2ban_log_tail
+
+        - name: Fail when fail2ban is not stable
+          ansible.builtin.fail:
+            msg: |
+              fail2ban did not remain active after startup.
+              journalctl:
+              {{ fail2ban_active_diagnostics.stdout | default('no journal output') }}
+
+              /var/log/fail2ban.log tail:
+              {{ fail2ban_log_tail.stdout | default('no fail2ban.log output') }}
+      when: fail2ban_enable
+
+    - name: Detect whether runtime fail2ban ignore cleanup is needed
+      ansible.builtin.set_fact:
+        fail2ban_cleanup_needed: "{{ (fail2ban_runtime_ignoreip | default([]) | length) > 0 }}"
+
+    - name: Remove transient bootstrap IP from fail2ban ignore list at the end
+      block:
+        - name: Clear runtime fail2ban ignore list
+          ansible.builtin.set_fact:
+            fail2ban_runtime_ignoreip: []
+
+        - name: Re-apply fail2ban jail without runtime bootstrap IP
+          ansible.builtin.include_role:
+            name: fail2ban
+            tasks_from: apply_jail
+
+        - name: Restart fail2ban to apply final ignore list
+          ansible.builtin.service:
+            name: fail2ban
+            state: restarted
+      when:
+        - fail2ban_enable
+        - fail2ban_cleanup_runtime_ignoreip_at_end | default(true)
+        - fail2ban_cleanup_needed | default(false)
+
+    - name: Verify fail2ban remains active after cleanup
+      block:
+        - name: Wait until fail2ban service is active after cleanup
+          ansible.builtin.command:
+            cmd: systemctl is-active fail2ban
+          register: fail2ban_active_check_after_cleanup
+          changed_when: false
+          retries: 6
+          delay: 2
+          until:
+            - fail2ban_active_check_after_cleanup.rc == 0
+            - (fail2ban_active_check_after_cleanup.stdout | trim) == "active"
+      rescue:
+        - name: Collect fail2ban diagnostics when post-cleanup check fails
+          ansible.builtin.command:
+            cmd: /bin/sh -c 'journalctl -u fail2ban -n 120 --no-pager || true'
+          changed_when: false
+          register: fail2ban_after_cleanup_diagnostics
+
+        - name: Collect fail2ban log file tail after cleanup
+          ansible.builtin.command:
+            cmd: /bin/sh -c 'tail -n 120 /var/log/fail2ban.log 2>/dev/null || true'
+          changed_when: false
+          register: fail2ban_after_cleanup_log_tail
+
+        - name: Fail when fail2ban is not stable after cleanup
+          ansible.builtin.fail:
+            msg: |
+              fail2ban did not remain active after cleanup.
+              journalctl:
+              {{ fail2ban_after_cleanup_diagnostics.stdout | default('no journal output') }}
+
+              /var/log/fail2ban.log tail:
+              {{ fail2ban_after_cleanup_log_tail.stdout | default('no fail2ban.log output') }}
+      when: fail2ban_enable
+
+    - name: Apply SSH hardening (disable root login and password auth)
+      ansible.builtin.include_role:
+        name: ssh_hardening
+      when: ssh_hardening_enable | default(true)

@@ -1,0 +1,17 @@
+---
+xui_enable: false
+xui_repo: MHSanaei/3x-ui
+xui_version: latest
+xui_force_reinstall: false
+xui_cleanup_install_artifacts: true
+
+xui_install_dir: /usr/local/x-ui
+xui_service_name: x-ui
+xui_api_timeout: 30
+
+xui_configure_panel: true
+xui_reconfigure_panel: false
+xui_panel_port: 6363
+xui_panel_username: admin
+xui_panel_password: admin
+xui_panel_web_base_path: ""

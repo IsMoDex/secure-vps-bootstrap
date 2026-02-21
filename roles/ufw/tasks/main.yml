@@ -1,0 +1,110 @@
+---
+- name: Ensure ufw package is installed
+  ansible.builtin.apt:
+    name: ufw
+    state: present
+    lock_timeout: "{{ apt_lock_timeout }}"
+
+- name: Check ufw binary path
+  ansible.builtin.stat:
+    path: "{{ ufw_binary_path }}"
+  register: ufw_binary_stat
+
+- name: Ensure ufw binary exists
+  ansible.builtin.assert:
+    that:
+      - ufw_binary_stat.stat.exists
+      - ufw_binary_stat.stat.executable
+    fail_msg: "UFW binary not found or not executable at {{ ufw_binary_path }}."
+
+- name: Ensure /usr/bin/ufw symlink exists for interactive shells
+  ansible.builtin.file:
+    src: "{{ ufw_binary_path }}"
+    dest: /usr/bin/ufw
+    state: link
+    force: true
+  when:
+    - ufw_create_usr_bin_symlink | default(true)
+    - ufw_binary_path != "/usr/bin/ufw"
+
+- name: Validate UFW rule format
+  ansible.builtin.assert:
+    that:
+      - item is match("^[0-9]+/(tcp|udp)$")
+    fail_msg: "Each ufw_allow_rules item must look like '<port>/tcp' or '<port>/udp'."
+  loop: "{{ ufw_allow_rules }}"
+
+- name: Validate local-only UFW rules
+  ansible.builtin.assert:
+    that:
+      - item.source is defined
+      - item.source | length > 0
+      - item.port is defined
+      - item.port | int > 0
+      - item.proto is defined
+      - item.proto in ["tcp", "udp"]
+    fail_msg: "Each ufw_allow_local_rules item must include source, port, proto (tcp/udp)."
+  loop: "{{ ufw_allow_local_rules | default([]) }}"
+
+- name: Set UFW default incoming policy
+  ansible.builtin.command:
+    cmd: "{{ ufw_binary_path }} default {{ ufw_default_incoming }} incoming"
+  environment:
+    UFW_FORCE: "1"
+  changed_when: false
+
+- name: Set UFW default outgoing policy
+  ansible.builtin.command:
+    cmd: "{{ ufw_binary_path }} default {{ ufw_default_outgoing }} outgoing"
+  environment:
+    UFW_FORCE: "1"
+  changed_when: false
+
+- name: Set UFW default routed policy
+  ansible.builtin.command:
+    cmd: "{{ ufw_binary_path }} default {{ ufw_default_routed }} routed"
+  environment:
+    UFW_FORCE: "1"
+  changed_when: false
+
+- name: Configure UFW logging
+  ansible.builtin.command:
+    cmd: "{{ ufw_binary_path }} logging {{ ufw_logging }}"
+  environment:
+    UFW_FORCE: "1"
+  changed_when: false
+
+- name: Allow required ports in UFW
+  ansible.builtin.command:
+    cmd: "{{ ufw_binary_path }} allow {{ item.split('/')[0] }}/{{ item.split('/')[1] }}"
+  loop: "{{ ufw_allow_rules }}"
+  environment:
+    UFW_FORCE: "1"
+  changed_when: false
+
+- name: Allow local-only service ports in UFW
+  ansible.builtin.command:
+    cmd: "{{ ufw_binary_path }} allow from {{ item.source }} to any port {{ item.port }} proto {{ item.proto }}"
+  loop: "{{ ufw_allow_local_rules | default([]) }}"
+  loop_control:
+    label: "{{ item.source }} -> {{ item.port }}/{{ item.proto }}"
+  environment:
+    UFW_FORCE: "1"
+  changed_when: false
+  when: ufw_enable
+
+- name: Ensure UFW is enabled
+  ansible.builtin.command:
+    cmd: "{{ ufw_binary_path }} --force enable"
+  environment:
+    UFW_FORCE: "1"
+  changed_when: false
+  when: ufw_enable
+
+- name: Ensure UFW is disabled
+  ansible.builtin.command:
+    cmd: "{{ ufw_binary_path }} disable"
+  environment:
+    UFW_FORCE: "1"
+  changed_when: false
+  when: not ufw_enable

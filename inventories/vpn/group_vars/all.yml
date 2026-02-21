@@ -1,0 +1,119 @@
+---
+# ubuntu bootstrap resilience
+bootstrap_wait_for_ssh_timeout: 600
+bootstrap_wait_for_cloud_init: true
+apt_lock_timeout: 300
+apt_cache_valid_time: 3600
+apt_update_cache_retries: 20
+apt_update_cache_retry_max_delay: 12
+
+# 1) sudoers
+sudoers_target_group: sudo
+sudoers_no_password: false
+sudoers_dropin_file: /etc/sudoers.d/90-ansible-admin
+sudoers_secure_path: /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+sudoers_use_pty: true
+
+# 2) ufw
+ufw_enable: true
+ufw_binary_path: /usr/sbin/ufw
+ufw_create_usr_bin_symlink: true
+ufw_default_incoming: deny
+ufw_default_outgoing: allow
+ufw_default_routed: deny
+ufw_logging: "on"
+ufw_allow_rules:
+  - "22/tcp"
+  - "80/tcp"
+  - "443/tcp"
+  - "2096/tcp"
+  - "6363/tcp"
+ufw_allow_local_rules:
+  - source: "127.0.0.1"
+    port: 11111
+    proto: tcp
+  - source: "::1"
+    port: 11111
+    proto: tcp
+  - source: "127.0.0.1"
+    port: 62789
+    proto: tcp
+  - source: "::1"
+    port: 62789
+    proto: tcp
+
+# 3) fail2ban
+fail2ban_enable: true
+fail2ban_defer_start_until_end: true
+fail2ban_add_current_ssh_client_to_ignoreip: true
+fail2ban_cleanup_runtime_ignoreip_at_end: true
+fail2ban_allowipv6: auto
+fail2ban_banaction: ufw
+fail2ban_journalmatch: "_SYSTEMD_UNIT=ssh.service + _COMM=sshd"
+fail2ban_bantime: "1h"
+fail2ban_findtime: "10m"
+fail2ban_maxretry: 5
+fail2ban_backend: systemd
+fail2ban_destemail: ""
+fail2ban_sender: fail2ban@localhost
+fail2ban_ignoreip:
+  - 127.0.0.1/8
+  - ::1
+
+# 4) rsync
+rsync_package_name: rsync
+
+# 5) bbr/sysctl
+bbr_enable: true
+bbr_sysctl_params:
+  net.core.default_qdisc: fq
+  net.ipv4.tcp_congestion_control: bbr
+  net.ipv4.tcp_fastopen: 3
+  net.ipv4.tcp_mtu_probing: 1
+
+# 6) timesync (chrony or systemd-timesyncd)
+timesync_provider: chrony
+timesync_timezone: Europe/Moscow
+timesync_ntp_servers:
+  - 1.pool.ntp.org
+  - 2.pool.ntp.org
+  - 3.pool.ntp.org
+
+# 7) new sudo user / ssh key only
+admin_user_name: modex
+admin_user_groups:
+  - sudo
+admin_user_shell: /bin/bash
+admin_user_password_lock: false
+admin_user_password_plain: "modex"
+admin_user_password_hash_salt: "modexsalt"
+admin_user_ssh_pubkey: "ssh-ed25519 paste_here_your_public_key_ed25519 your@laptop"
+
+# 8) 3x-ui
+xui_enable: true
+xui_repo: MHSanaei/3x-ui
+xui_version: latest
+xui_force_reinstall: false
+xui_cleanup_install_artifacts: true
+xui_configure_panel: true
+xui_reconfigure_panel: false
+xui_panel_port: 6363
+xui_panel_username: modex
+xui_panel_password: modex
+xui_panel_web_base_path: ""
+
+# 9) ssh hardening
+ssh_hardening_enable: true
+ssh_hardening_service_name: ssh
+ssh_hardening_dropin_file: /etc/ssh/sshd_config.d/00-hardening.conf
+ssh_hardening_manage_cloud_init_conf: true
+ssh_hardening_permit_root_login: "no"
+ssh_hardening_password_authentication: "no"
+ssh_hardening_kbd_interactive_authentication: "no"
+ssh_hardening_challenge_response_authentication: "no"
+ssh_hardening_pubkey_authentication: "yes"
+ssh_hardening_permit_empty_passwords: "no"
+ssh_hardening_use_pam: "yes"
+
+# bootstrap control
+require_root_for_bootstrap: true

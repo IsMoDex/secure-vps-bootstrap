@@ -1,0 +1,47 @@
+---
+- name: Ensure admin SSH key placeholder is not used
+  ansible.builtin.assert:
+    that:
+      - "'paste_here_your_public_key_ed25519' not in (admin_user_ssh_pubkey | lower)"
+    fail_msg: "Set admin_user_ssh_pubkey in inventories/vpn/group_vars/private.local.yml (ignored by git)."
+
+- name: Validate admin SSH public key
+  ansible.builtin.assert:
+    that:
+      - admin_user_ssh_pubkey is match("^(ssh-rsa|ssh-ed25519|ecdsa-sha2-nistp(256|384|521))\\s+")
+    fail_msg: "admin_user_ssh_pubkey must be a valid SSH public key string."
+
+- name: Validate admin password settings when password lock is disabled
+  ansible.builtin.assert:
+    that:
+      - admin_user_password_plain is defined
+      - (admin_user_password_plain | length) > 0
+    fail_msg: "admin_user_password_plain must be defined and non-empty when admin_user_password_lock=false."
+  when: not admin_user_password_lock
+
+- name: Ensure admin user exists
+  ansible.builtin.user:
+    name: "{{ admin_user_name }}"
+    groups: "{{ admin_user_groups }}"
+    append: true
+    shell: "{{ admin_user_shell }}"
+    create_home: true
+    password_lock: "{{ admin_user_password_lock }}"
+    password: "{{ (admin_user_password_plain | password_hash('sha512', admin_user_password_hash_salt | default(admin_user_name))) if (not admin_user_password_lock) else omit }}"
+    state: present
+
+- name: Ensure .ssh directory exists for admin user
+  ansible.builtin.file:
+    path: "/home/{{ admin_user_name }}/.ssh"
+    state: directory
+    owner: "{{ admin_user_name }}"
+    group: "{{ admin_user_name }}"
+    mode: "0700"
+
+- name: Install admin public key
+  ansible.builtin.copy:
+    dest: "/home/{{ admin_user_name }}/.ssh/authorized_keys"
+    content: "{{ admin_user_ssh_pubkey }}\n"
+    owner: "{{ admin_user_name }}"
+    group: "{{ admin_user_name }}"
+    mode: "0600"

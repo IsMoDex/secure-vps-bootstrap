@@ -1,0 +1,5 @@
+.ansible/
+*.retry
+__pycache__/
+inventories/vpn/hosts.ini
+inventories/vpn/group_vars/private.local.yml

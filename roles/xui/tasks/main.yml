@@ -1,0 +1,386 @@
+---
+- name: Ensure prerequisites for 3x-ui are installed
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - curl
+      - tar
+    state: present
+    lock_timeout: "{{ apt_lock_timeout }}"
+
+- name: Map system architecture to 3x-ui release artifact
+  ansible.builtin.set_fact:
+    xui_arch: "{{ xui_arch_map[ansible_architecture] | default('') }}"
+  vars:
+    xui_arch_map:
+      x86_64: amd64
+      amd64: amd64
+      i386: 386
+      i686: 386
+      aarch64: arm64
+      arm64: arm64
+      armv7l: armv7
+      armv6l: armv6
+      armv5tel: armv5
+      s390x: s390x
+
+- name: Ensure host architecture is supported by 3x-ui releases
+  ansible.builtin.assert:
+    that:
+      - xui_arch | length > 0
+    fail_msg: "Unsupported architecture for 3x-ui: {{ ansible_architecture }}."
+
+- name: Resolve latest 3x-ui version from GitHub API
+  ansible.builtin.uri:
+    url: "https://api.github.com/repos/{{ xui_repo }}/releases/latest"
+    method: GET
+    headers:
+      Accept: application/vnd.github+json
+    return_content: true
+    timeout: "{{ xui_api_timeout }}"
+  register: xui_latest_release
+  changed_when: false
+  when: xui_version == "latest"
+
+- name: Set target 3x-ui version
+  ansible.builtin.set_fact:
+    xui_target_version: >-
+      {{
+        (
+          xui_latest_release.json.tag_name
+          if xui_version == "latest"
+          else xui_version
+        )
+        | trim
+      }}
+
+- name: Normalize target 3x-ui version prefix
+  ansible.builtin.set_fact:
+    xui_target_version: >-
+      {{ xui_target_version if xui_target_version.startswith('v') else ('v' ~ xui_target_version) }}
+
+- name: Validate target 3x-ui version
+  ansible.builtin.assert:
+    that:
+      - xui_target_version is match("^v[0-9].*")
+    fail_msg: "xui_version must be 'latest' or a valid tag (for example: v2.6.0)."
+
+- name: Check existing 3x-ui binary
+  ansible.builtin.stat:
+    path: "{{ xui_install_dir }}/x-ui"
+  register: xui_binary_stat
+
+- name: Read installed 3x-ui version marker
+  ansible.builtin.slurp:
+    path: /etc/x-ui/.ansible_installed_version
+  register: xui_installed_version_marker
+  failed_when: false
+  changed_when: false
+
+- name: Set installed 3x-ui version fact
+  ansible.builtin.set_fact:
+    xui_installed_version: >-
+      {{
+        (xui_installed_version_marker.content | b64decode | trim)
+        if (xui_installed_version_marker.content is defined)
+        else ''
+      }}
+
+- name: Decide whether 3x-ui installation is required
+  ansible.builtin.set_fact:
+    xui_needs_install: >-
+      {{
+        (xui_force_reinstall | bool) or
+        (not xui_binary_stat.stat.exists) or
+        (xui_installed_version != xui_target_version)
+      }}
+    xui_release_url: "https://github.com/{{ xui_repo }}/releases/download/{{ xui_target_version }}/x-ui-linux-{{ xui_arch }}.tar.gz"
+    xui_release_archive: "/tmp/x-ui-{{ xui_target_version }}-linux-{{ xui_arch }}.tar.gz"
+
+- name: Install or upgrade 3x-ui from official release
+  when: xui_needs_install
+  block:
+    - name: Download 3x-ui archive
+      ansible.builtin.get_url:
+        url: "{{ xui_release_url }}"
+        dest: "{{ xui_release_archive }}"
+        mode: "0644"
+        timeout: 120
+        force: true
+
+    - name: Remove previous temporary 3x-ui extraction directory
+      ansible.builtin.file:
+        path: /tmp/x-ui
+        state: absent
+
+    - name: Extract 3x-ui archive
+      ansible.builtin.unarchive:
+        src: "{{ xui_release_archive }}"
+        dest: /tmp
+        remote_src: true
+
+    - name: Check extracted 3x-ui binary
+      ansible.builtin.stat:
+        path: /tmp/x-ui/x-ui
+      register: xui_extracted_binary
+
+    - name: Ensure extracted 3x-ui binary exists
+      ansible.builtin.assert:
+        that:
+          - xui_extracted_binary.stat.exists
+        fail_msg: "3x-ui archive extracted, but /tmp/x-ui/x-ui was not found."
+
+    - name: Stop existing 3x-ui service before update
+      ansible.builtin.service:
+        name: "{{ xui_service_name }}"
+        state: stopped
+      failed_when: false
+
+    - name: Remove previous 3x-ui installation directory
+      ansible.builtin.file:
+        path: "{{ xui_install_dir }}"
+        state: absent
+
+    - name: Install extracted 3x-ui files
+      ansible.builtin.command:
+        argv:
+          - cp
+          - -a
+          - /tmp/x-ui
+          - "{{ xui_install_dir | dirname }}/"
+
+    - name: Ensure 3x-ui binaries are executable
+      ansible.builtin.file:
+        path: "{{ item }}"
+        mode: "0755"
+      loop:
+        - "{{ xui_install_dir }}/x-ui"
+        - "{{ xui_install_dir }}/x-ui.sh"
+
+    - name: Ensure bundled xray binary is executable when present
+      ansible.builtin.command:
+        cmd: /bin/sh -c 'if ls {{ xui_install_dir }}/bin/xray-linux-* >/dev/null 2>&1; then chmod +x {{ xui_install_dir }}/bin/xray-linux-*; fi'
+      changed_when: false
+
+    - name: Check main 3x-ui service unit file
+      ansible.builtin.stat:
+        path: "{{ xui_install_dir }}/x-ui.service"
+      register: xui_service_unit_main
+
+    - name: Check Debian 3x-ui service unit file
+      ansible.builtin.stat:
+        path: "{{ xui_install_dir }}/x-ui.service.debian"
+      register: xui_service_unit_debian
+
+    - name: Choose 3x-ui service unit source
+      ansible.builtin.set_fact:
+        xui_service_unit_src: >-
+          {{
+            (xui_install_dir ~ '/x-ui.service')
+            if xui_service_unit_main.stat.exists
+            else (
+              (xui_install_dir ~ '/x-ui.service.debian')
+              if xui_service_unit_debian.stat.exists
+              else ''
+            )
+          }}
+
+    - name: Ensure 3x-ui service unit file exists in release archive
+      ansible.builtin.assert:
+        that:
+          - xui_service_unit_src | length > 0
+        fail_msg: "No x-ui.service or x-ui.service.debian found in extracted archive."
+
+    - name: Install x-ui command wrapper
+      ansible.builtin.copy:
+        src: "{{ xui_install_dir }}/x-ui.sh"
+        dest: /usr/bin/x-ui
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install 3x-ui systemd unit
+      ansible.builtin.copy:
+        src: "{{ xui_service_unit_src }}"
+        dest: "/etc/systemd/system/{{ xui_service_name }}.service"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Reload systemd after 3x-ui install
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Ensure /etc/x-ui exists
+      ansible.builtin.file:
+        path: /etc/x-ui
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Store installed 3x-ui version marker
+      ansible.builtin.copy:
+        dest: /etc/x-ui/.ansible_installed_version
+        content: "{{ xui_target_version }}\n"
+        owner: root
+        group: root
+        mode: "0644"
+
+- name: Configure 3x-ui panel settings
+  when:
+    - xui_configure_panel | bool
+    - xui_needs_install or (xui_reconfigure_panel | bool)
+  block:
+    - name: Validate 3x-ui panel settings
+      ansible.builtin.assert:
+        that:
+          - xui_panel_username | length > 0
+          - xui_panel_password | length > 0
+          - (xui_panel_port | int) > 0
+        fail_msg: "xui_panel_username, xui_panel_password and xui_panel_port must be set."
+
+    - name: Apply 3x-ui panel credentials and port
+      ansible.builtin.command:
+        argv: >-
+          {{
+            [
+              (xui_install_dir ~ '/x-ui'),
+              'setting',
+              '-username', xui_panel_username,
+              '-password', xui_panel_password,
+              '-port', (xui_panel_port | string)
+            ]
+            +
+            (
+              ['-webBasePath', xui_panel_web_base_path]
+              if (xui_panel_web_base_path | length > 0)
+              else []
+            )
+          }}
+      register: xui_panel_settings_apply
+      changed_when: true
+
+    - name: Restart 3x-ui service after panel settings update
+      ansible.builtin.service:
+        name: "{{ xui_service_name }}"
+        state: restarted
+
+- name: Ensure 3x-ui service is enabled and running
+  ansible.builtin.service:
+    name: "{{ xui_service_name }}"
+    state: started
+    enabled: true
+
+- name: Verify 3x-ui service is active
+  ansible.builtin.command:
+    cmd: "systemctl is-active {{ xui_service_name }}"
+  register: xui_service_active
+  changed_when: false
+  failed_when: >
+    xui_service_active.rc != 0 or
+    (xui_service_active.stdout | trim) != "active"
+
+- name: Check whether 3x-ui panel port is listening
+  ansible.builtin.command:
+    cmd: >-
+      /bin/sh -c "ss -H -ltn '( sport = :{{ xui_panel_port | int }} )' | grep -q ."
+  register: xui_panel_port_check
+  changed_when: false
+  failed_when: false
+  when: xui_configure_panel | bool
+
+- name: Re-apply 3x-ui panel settings when panel port is not listening
+  when:
+    - xui_configure_panel | bool
+    - xui_panel_port_check.rc != 0
+  block:
+    - name: Apply 3x-ui panel credentials and port (recovery)
+      ansible.builtin.command:
+        argv: >-
+          {{
+            [
+              (xui_install_dir ~ '/x-ui'),
+              'setting',
+              '-username', xui_panel_username,
+              '-password', xui_panel_password,
+              '-port', (xui_panel_port | string)
+            ]
+            +
+            (
+              ['-webBasePath', xui_panel_web_base_path]
+              if (xui_panel_web_base_path | length > 0)
+              else []
+            )
+          }}
+      changed_when: true
+
+    - name: Restart 3x-ui service after recovery settings apply
+      ansible.builtin.service:
+        name: "{{ xui_service_name }}"
+        state: restarted
+
+    - name: Wait until 3x-ui service is active after recovery
+      ansible.builtin.command:
+        cmd: "systemctl is-active {{ xui_service_name }}"
+      register: xui_service_active_after_recovery
+      changed_when: false
+      retries: 8
+      delay: 2
+      until:
+        - xui_service_active_after_recovery.rc == 0
+        - (xui_service_active_after_recovery.stdout | trim) == "active"
+
+    - name: Re-check whether 3x-ui panel port is listening after recovery
+      ansible.builtin.command:
+        cmd: >-
+          /bin/sh -c "ss -H -ltn '( sport = :{{ xui_panel_port | int }} )' | grep -q ."
+      register: xui_panel_port_check_after_recovery
+      changed_when: false
+      failed_when: false
+      retries: 15
+      delay: 2
+      until: xui_panel_port_check_after_recovery.rc == 0
+
+    - name: Show effective 3x-ui settings after recovery
+      ansible.builtin.command:
+        argv:
+          - "{{ xui_install_dir }}/x-ui"
+          - setting
+          - -show
+          - "true"
+      register: xui_panel_settings_after_recovery
+      changed_when: false
+      failed_when: false
+
+    - name: Collect x-ui journal after recovery
+      ansible.builtin.command:
+        cmd: /bin/sh -c 'journalctl -u {{ xui_service_name }} -n 80 --no-pager || true'
+      register: xui_journal_after_recovery
+      changed_when: false
+
+    - name: Assert 3x-ui panel port is listening after recovery
+      ansible.builtin.assert:
+        that:
+          - xui_panel_port_check_after_recovery.rc == 0
+          - "('port: ' ~ (xui_panel_port | string)) in (xui_panel_settings_after_recovery.stdout | lower)"
+        fail_msg: |
+          3x-ui service is running, but panel port {{ xui_panel_port }} is still not listening.
+          Effective settings:
+          {{ xui_panel_settings_after_recovery.stdout | default('no output') }}
+
+          journalctl:
+          {{ xui_journal_after_recovery.stdout | default('no journal output') }}
+
+- name: Cleanup 3x-ui installer artifacts
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ xui_release_archive }}"
+    - /tmp/x-ui
+  when:
+    - xui_cleanup_install_artifacts | bool
+    - xui_needs_install

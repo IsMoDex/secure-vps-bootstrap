@@ -1,0 +1,20 @@
+---
+- name: Ensure sudo package is installed
+  ansible.builtin.apt:
+    name: sudo
+    state: present
+    lock_timeout: "{{ apt_lock_timeout }}"
+
+- name: Ensure sudo group exists
+  ansible.builtin.group:
+    name: "{{ sudoers_target_group }}"
+    state: present
+
+- name: Configure sudoers drop-in
+  ansible.builtin.template:
+    src: ansible-sudoers.j2
+    dest: "{{ sudoers_dropin_file }}"
+    owner: root
+    group: root
+    mode: "0440"
+    validate: /usr/sbin/visudo -cf %s

@@ -1,0 +1,21 @@
+[DEFAULT]
+allowipv6 = {{ fail2ban_allowipv6 }}
+banaction = {{ fail2ban_banaction }}
+
+[sshd]
+enabled = true
+port = ssh
+filter = sshd
+backend = {{ fail2ban_effective_backend | default(fail2ban_backend) }}
+{% if (fail2ban_effective_backend | default(fail2ban_backend)) == "systemd" %}
+journalmatch = {{ fail2ban_journalmatch }}
+{% endif %}
+maxretry = {{ fail2ban_maxretry }}
+findtime = {{ fail2ban_findtime }}
+bantime = {{ fail2ban_bantime }}
+ignoreip = {{ fail2ban_effective_ignoreip | join(" ") }}
+{% if fail2ban_destemail | length > 0 %}
+destemail = {{ fail2ban_destemail }}
+sender = {{ fail2ban_sender }}
+action = %(action_mwl)s
+{% endif %}
